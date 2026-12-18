@@ -3,7 +3,10 @@ import smtplib
 import requests
 import urllib.parse
 import json
-from datetime import datetime, timedelta
+import re
+import html as html_lib
+import calendar
+from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from dotenv import load_dotenv
@@ -118,39 +121,325 @@ def fetch_huggingface_trending():
 
 
 # ---------------------------------------------------------------------------
-# 2. New model releases — watch key labs on Hugging Face
+# 2. Major model releases — big labs, shown FIRST in the digest
+#    Signals: (a) official lab announcement feeds, (b) Anthropic sitemap,
+#             (c) press fallback for labs without a readable feed,
+#             (d) brand-new model repos on the labs' Hugging Face orgs.
 # ---------------------------------------------------------------------------
-def fetch_new_model_releases():
-    orgs = [
-        ("moonshotai",   "Kimi / Moonshot AI"),
-        ("THUDM",        "GLM / Zhipu AI"),
-        ("Qwen",         "Qwen / Alibaba"),
-        ("deepseek-ai",  "DeepSeek"),
-        ("meta-llama",   "Meta Llama"),
-        ("mistralai",    "Mistral AI"),
-        ("google",       "Google"),
-        ("microsoft",    "Microsoft"),
-        ("01-ai",        "Yi / 01.AI"),
-        ("cohere-for-ai","Cohere"),
-        ("xai-org",      "xAI / Grok"),
-    ]
-    releases = []
-    for org_id, org_label in orgs:
+MAJOR_RELEASE_WINDOW_DAYS = 3   # only items published/created this recently
+HF_MAX_REPOS_PER_ORG = 3
+MAJOR_KEY_FIELDS = ['kind', 'lab', 'dedup_id']   # dedup-cache key
+HTTP_TIMEOUT = 15
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; feed-reader)"}
+
+# (lab label, feed URL, strict)
+# strict=True  -> general corporate newsroom: needs a known model family
+# strict=False -> AI-dedicated lab feed: looser title rules are safe
+LAB_FEEDS = [
+    ("OpenAI",    "https://openai.com/news/rss.xml",              False),
+    ("Google",    "https://deepmind.google/blog/rss.xml",         False),
+    ("Google",    "https://blog.google/products/gemini/rss/",     False),
+    ("Google",    "https://blog.google/technology/ai/rss/",       False),
+    ("Mistral AI", "https://mistral.ai/rss.xml",                  False),
+    ("Qwen / Alibaba", "https://qwenlm.github.io/blog/index.xml", False),
+    ("Meta",      "https://about.fb.com/news/feed/",              True),
+    ("Microsoft", "https://blogs.microsoft.com/feed/",            True),
+    ("Microsoft", "https://azure.microsoft.com/en-us/blog/feed/", True),
+    ("NVIDIA",    "https://blogs.nvidia.com/feed/",               True),
+    ("Amazon",    "https://www.aboutamazon.com/news/rss",         True),
+    ("Amazon",    "https://aws.amazon.com/blogs/aws/feed/",       True),
+]
+
+# Backup signal for every lab (and the only one for labs that block automated
+# readers, e.g. xAI): fast-moving press / aggregator headlines naming a model
+# family. Dropped when an official post already covers the same model.
+PRESS_FEEDS = [
+    ("Hacker News",  "https://hnrss.org/frontpage"),
+    ("TechCrunch",   "https://techcrunch.com/category/artificial-intelligence/feed/"),
+    ("The Verge",    "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"),
+    ("The Decoder",  "https://the-decoder.com/feed/"),
+    ("Ars Technica", "https://arstechnica.com/ai/feed/"),
+    ("VentureBeat",  "https://venturebeat.com/category/ai/feed/"),
+]
+# model family (regex, matched on the family name in a headline) -> lab
+PRESS_FAMILY_TO_LAB = [
+    (r"claude", "Anthropic"),
+    (r"gpt|o[1-9]|sora|dall[- ]?e", "OpenAI"),
+    (r"gemini|[a-z]*gemma|veo|imagen|lyria|nano banana|alpha[a-z]+", "Google"),
+    (r"llama", "Meta"),
+    (r"phi", "Microsoft"),
+    (r"grok", "xAI"),
+    (r"mistral|codestral|devstral|magistral|pixtral|voxtral|ministral", "Mistral AI"),
+    (r"nova|titan", "Amazon"),
+    (r"nemotron", "NVIDIA"),
+    (r"qwen|qwq|qvq", "Qwen / Alibaba"),
+    (r"deepseek", "DeepSeek"),
+    (r"kimi", "Moonshot AI"),
+    (r"glm", "Zhipu AI"),
+    (r"ernie", "Baidu"),
+    (r"hunyuan", "Tencent"),
+]
+
+# Hugging Face orgs of the same labs (open-weight drops)
+LAB_HF_ORGS = [
+    ("openai",      "OpenAI"),
+    ("google",      "Google"),
+    ("meta-llama",  "Meta"),
+    ("facebook",    "Meta"),
+    ("microsoft",   "Microsoft"),
+    ("mistralai",   "Mistral AI"),
+    ("nvidia",      "NVIDIA"),
+    ("amazon",      "Amazon"),
+    ("apple",       "Apple"),
+    ("xai-org",     "xAI"),
+    ("deepseek-ai", "DeepSeek"),
+    ("Qwen",        "Qwen / Alibaba"),
+    ("moonshotai",  "Moonshot AI"),
+    ("zai-org",     "Zhipu AI"),
+    ("CohereLabs",  "Cohere"),
+    ("01-ai",       "01.AI"),
+]
+
+# --- headline classifier (rule-based; see tests/test_release_detector.py) ---
+_FAMILY = (
+    r"(?:claude|gpt|o[1-9]|sora|dall[- ]?e|gemini|[a-z]*gemma|veo|imagen|lyria|"
+    r"nano banana|alpha[a-z]+|llama|phi|grok|mistral|codestral|devstral|"
+    r"magistral|pixtral|voxtral|ministral|nova|titan|nemotron|qwen|qwq|qvq|"
+    r"deepseek|kimi|glm|ernie|hunyuan)"
+)
+_VERSION = r"(?!20\d\d\b)v?\d+(?:\.\d+)*[a-z]?"
+_RE_FAMILY = re.compile(rf"\b{_FAMILY}\b", re.I)
+# "Claude Fable 5.2", "GPT-Live-1.2", "Gemini 4", "GLM-5.4"
+_RE_FAMILY_VERSION = re.compile(rf"\b{_FAMILY}(?:[ -][A-Za-z]+){{0,2}}[ -]?{_VERSION}(?![\w%])", re.I)
+_RE_LAUNCH = re.compile(
+    r"\b(introducing|announcing|announces|unveil\w*|launch\w*|releas\w*|debut\w*|"
+    r"now available|generally available|is here|rolls? out|rolling out)\b", re.I)
+# Title *starts* with "<Name> <version>" — catches families not listed above
+_RE_NAME_VERSION_START = re.compile(
+    rf"^(?:Introducing |Announcing )?[A-Z][\w.]*(?:[ -][A-Z][\w.]*){{0,2}}[ -]{_VERSION}(?![\w%])")
+# Title starts with "<FamilyName>: ..."  e.g. "CellGemma: Predicting ..."
+_RE_FAMILY_COLON_START = re.compile(rf"^(?:[A-Z][\w-]* )?{_FAMILY}(?: [A-Z][\w-]*)?:", re.I)
+_RE_NEGATIVE = re.compile(
+    r"^(how|why|what|when|where|inside|behind|\d+ )\b|year in review|highlights|"
+    r"\bhelping\b|\bcustomers?\b|\btrends?\b|\btips\b|deprecat|case study|"
+    r"\b(lawsuit|sues?|sued|court|ban(s|ned)?)\b", re.I)
+
+
+def looks_like_model_release(title, strict=False):
+    """Heuristic: does this headline announce a new model?
+
+    strict=True is for noisy sources (corporate newsrooms, press) and requires
+    a known model family. Precision is favoured over recall there.
+    """
+    title = " ".join((title or "").split())
+    if not title or _RE_NEGATIVE.search(title):
+        return False
+    family = _RE_FAMILY.search(title)
+    family_version = _RE_FAMILY_VERSION.search(title)
+    launch = _RE_LAUNCH.search(title)
+    if family and launch:
+        return True
+    if family_version and family_version.start() == 0:    # headline leads with the model
+        return True
+    if strict:
+        return False
+    return bool(
+        family_version
+        or _RE_NAME_VERSION_START.search(title)
+        or _RE_FAMILY_COLON_START.search(title)
+    )
+
+
+def _http_get(url):
+    r = requests.get(url, headers=HTTP_HEADERS, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    return r
+
+
+def _entry_datetime(entry):
+    t = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not t:
+        return None
+    return datetime.fromtimestamp(calendar.timegm(t), tz=timezone.utc)
+
+
+def _norm_title(title):
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+def _lab_for_family(family):
+    for pattern, lab in PRESS_FAMILY_TO_LAB:
+        if re.fullmatch(pattern, family, re.I):
+            return lab
+    return None
+
+
+def _model_keys(title):
+    """Normalised model names in a headline, e.g. {'gpt live 1 2', 'gemini 4'}.
+    Falls back to bare family names when no version is given."""
+    keys = {_norm_title(m.group(0)) for m in _RE_FAMILY_VERSION.finditer(title)}
+    return keys or {_norm_title(m.group(0)) for m in _RE_FAMILY.finditer(title)}
+
+
+def _announcement(lab, title, link, published, via=None):
+    title = " ".join(title.split())
+    return {
+        "kind": "Press report" if via else "Announcement",
+        "lab": lab,
+        # dedup-cache id: press reports are keyed by model so that a second
+        # outlet covering the same launch tomorrow is not sent again
+        "dedup_id": "press:" + "|".join(sorted(_model_keys(title))) if via else _norm_title(title),
+        "title": title,
+        "link": link,
+        "date": published.strftime("%b %d"),
+        "published": published.isoformat(),
+        "via": via,
+    }
+
+
+def fetch_anthropic_announcements(cutoff):
+    """Anthropic publishes no RSS feed: use the sitemap, then confirm each
+    candidate's real publish date from the article page (sitemap lastmod also
+    changes when old posts are edited)."""
+    items = []
+    sitemap = _http_get("https://www.anthropic.com/sitemap.xml").text
+    pairs = re.findall(
+        r"<loc>(https://www\.anthropic\.com/news/[^<]+)</loc>\s*<lastmod>([^<]+)</lastmod>", sitemap)
+    recent = []
+    for url, lastmod in pairs:
         try:
-            url = f"https://huggingface.co/api/models?author={org_id}&sort=lastModified&direction=-1&limit=3"
-            r = requests.get(url, timeout=10)
-            if r.status_code == 200:
-                items = r.json()
-                for item in items[:2]:
-                    item_id = item.get("modelId", "")
-                    releases.append({
-                        "org": org_label,
-                        "name": item_id,
-                        "link": f"https://huggingface.co/{item_id}",
-                    })
+            modified = datetime.fromisoformat(lastmod.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if modified >= cutoff:
+            recent.append((modified, url))
+    recent.sort(reverse=True)   # most recently touched first
+    for _, url in recent[:25]:
+        try:
+            page = _http_get(url).text
+            t = re.search(r'property="og:title" content="([^"]+)"', page)
+            d = re.search(r'article:published_time" content="([^"]+)"', page)
+            if not t or not d:
+                continue
+            published = datetime.fromisoformat(d.group(1).replace("Z", "+00:00"))
+            # published_time is date-only (midnight UTC): compare by calendar day
+            if published.date() < cutoff.date():
+                continue
+            title = html_lib.unescape(t.group(1))
+            if looks_like_model_release(title):
+                items.append(_announcement("Anthropic", title, url, published))
         except Exception as e:
-            print(f"  HF org error [{org_label}]: {e}")
-    return releases
+            print(f"  Anthropic page error [{url}]: {e}")
+    return items
+
+
+def fetch_lab_announcements(cutoff):
+    items = []
+    for lab, url, strict in LAB_FEEDS:
+        try:
+            feed = feedparser.parse(_http_get(url).content)
+            for entry in feed.entries[:40]:
+                published = _entry_datetime(entry)
+                title = entry.get("title", "")
+                if not published or published < cutoff:
+                    continue
+                if looks_like_model_release(title, strict=strict):
+                    items.append(_announcement(lab, title, entry.get("link", "#"), published))
+        except Exception as e:
+            print(f"  Lab feed error [{lab} | {url}]: {e}")
+    return items
+
+
+def fetch_press_announcements(cutoff):
+    items = []
+    for outlet, url in PRESS_FEEDS:
+        try:
+            feed = feedparser.parse(_http_get(url).content)
+            for entry in feed.entries[:40]:
+                published = _entry_datetime(entry)
+                title = entry.get("title", "")
+                if not published or published < cutoff:
+                    continue
+                family = _RE_FAMILY.search(title)
+                lab = _lab_for_family(family.group(0)) if family else None
+                if lab and looks_like_model_release(title, strict=True):
+                    items.append(_announcement(lab, title, entry.get("link", "#"), published, via=outlet))
+        except Exception as e:
+            print(f"  Press feed error [{outlet}]: {e}")
+    return items
+
+
+def fetch_lab_hf_repos(cutoff):
+    """Brand-new model repos (by createdAt, not lastModified) on big-lab orgs."""
+    items = []
+    for org_id, lab in LAB_HF_ORGS:
+        try:
+            url = (f"https://huggingface.co/api/models?author={org_id}"
+                   f"&sort=createdAt&direction=-1&limit=10")
+            fresh = []
+            for m in _http_get(url).json():
+                created = m.get("createdAt")
+                if not created:
+                    continue
+                created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                if created_dt >= cutoff:
+                    fresh.append((m, created_dt))
+            for m, created_dt in fresh[:HF_MAX_REPOS_PER_ORG]:
+                repo_id = m.get("id") or m.get("modelId", "")
+                extra = len(fresh) - HF_MAX_REPOS_PER_ORG
+                items.append({
+                    "kind": "Open weights",
+                    "lab": lab,
+                    "dedup_id": repo_id,
+                    "title": repo_id,
+                    "link": f"https://huggingface.co/{repo_id}",
+                    "date": created_dt.strftime("%b %d"),
+                    "published": created_dt.isoformat(),
+                    "via": "Hugging Face",
+                    "task": m.get("pipeline_tag") or "",
+                    "more": extra if extra > 0 and m is fresh[HF_MAX_REPOS_PER_ORG - 1][0] else 0,
+                })
+        except Exception as e:
+            print(f"  HF org error [{lab}]: {e}")
+    return items
+
+
+def fetch_major_model_releases():
+    """Announcements first (newest first), then open-weight repos."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAJOR_RELEASE_WINDOW_DAYS)
+    def safe(fetcher):
+        try:
+            return fetcher(cutoff)
+        except Exception as e:
+            print(f"  Major release source error [{fetcher.__name__}]: {e}")
+            return []
+
+    official = safe(fetch_anthropic_announcements) + safe(fetch_lab_announcements)
+    press = safe(fetch_press_announcements)
+
+    # same post is often syndicated across several feeds of one lab
+    seen, unique = set(), []
+    for a in official:
+        key = (a["lab"], a["dedup_id"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(a)
+
+    # press is a backup signal: keep a report only when no official post (and
+    # no earlier press report) already covers the same model of the same lab
+    covered = {(a["lab"], k) for a in unique for k in _model_keys(a["title"])}
+    for p in sorted(press, key=lambda a: a["published"]):   # earliest report wins
+        keys = {(p["lab"], k) for k in _model_keys(p["title"])}
+        if keys & covered:
+            continue
+        covered |= keys
+        unique.append(p)
+
+    unique.sort(key=lambda a: a["published"], reverse=True)
+
+    repos = fetch_lab_hf_repos(cutoff)
+    repos.sort(key=lambda r: r["published"], reverse=True)
+    return unique + repos
 
 
 # ---------------------------------------------------------------------------
@@ -200,9 +489,9 @@ def fetch_blog_rss():
         ("Anthropic",        "https://www.anthropic.com/feed.xml"),
         ("OpenAI",           "https://openai.com/blog/rss.xml"),
         ("Google DeepMind",  "https://deepmind.google/blog/rss.xml"),
-        ("Meta AI",          "https://ai.meta.com/blog/rss/"),
-        ("Microsoft AI",     "https://blogs.microsoft.com/ai/feed/"),
-        ("Mistral AI",       "https://mistral.ai/fr/news/rss.xml"),
+        ("Meta AI",          "https://about.fb.com/news/feed/"),
+        ("Microsoft AI",     "https://blogs.microsoft.com/feed/"),
+        ("Mistral AI",       "https://mistral.ai/rss.xml"),
         ("xAI",              "https://x.ai/blog/rss.xml"),
         ("NVIDIA",           "https://blogs.nvidia.com/feed/"),
         # Open-source / HF ecosystem
@@ -270,7 +559,7 @@ def fetch_arxiv_papers():
 # ---------------------------------------------------------------------------
 # HTML email builder
 # ---------------------------------------------------------------------------
-def build_html(hf_trending, model_releases, gh_releases, blogs, arxiv):
+def build_html(major_releases, hf_trending, gh_releases, blogs, arxiv):
     today = datetime.now().strftime("%B %d, %Y")
 
     def section_or_empty(items, renderer):
@@ -286,11 +575,21 @@ def build_html(hf_trending, model_releases, gh_releases, blogs, arxiv):
           <a href="{h['link']}">{icon} {h['name']}</a>
         </div>"""
 
-    def release_item(r):
+    def major_item(m):
+        esc = html_lib.escape
+        icon = {"Open weights": "📦", "Press report": "📰"}.get(m["kind"], "🚀")
+        details = [m["date"], m["kind"]]
+        if m.get("task"):
+            details.append(m["task"])
+        if m.get("via"):
+            details.append(f"via {m['via']}")
+        if m.get("more"):
+            details.append(f"+{m['more']} more new repos from this lab")
         return f"""
-        <div class="item">
-          <span class="badge">{r['org']}</span>
-          <a href="{r['link']}">🆕 {r['name']}</a>
+        <div class="item major">
+          <span class="badge major">{esc(m['lab'])}</span>
+          <a href="{esc(m['link'], quote=True)}">{icon} {esc(m['title'])}</a>
+          <div class="meta">{esc(' · '.join(details))}</div>
         </div>"""
 
     def gh_item(g):
@@ -342,6 +641,8 @@ def build_html(hf_trending, model_releases, gh_releases, blogs, arxiv):
   .desc{{color:#555;font-size:12px;margin:5px 0 0;line-height:1.5}}
   .badge{{background:#1a1a6e;color:#fff;padding:2px 7px;border-radius:3px;font-size:10px;font-weight:700;margin-right:5px}}
   .badge.gh{{background:#238636}}
+  .badge.major{{background:#b3261e}}
+  .item.major{{background:#fff7f5;border-left-color:#b3261e}}
 
   .footer{{background:#0a0a23;color:#aaa;font-size:12px;padding:22px;text-align:center;margin-top:20px}}
   .footer a{{color:#7eb8f7;text-decoration:none}}
@@ -361,11 +662,12 @@ def build_html(hf_trending, model_releases, gh_releases, blogs, arxiv):
 
   <div class="body">
 
+    <h2>🚨 Major Model Releases — Big Labs First</h2>
+    {"".join(major_item(m) for m in major_releases) if major_releases else
+     "<p style='color:#888;padding:10px 0;'>No new model releases from the major labs since the last digest.</p>"}
+
     <h2>🤗 Hugging Face — Trending Models &amp; Spaces</h2>
     {section_or_empty(hf_trending, hf_item)}
-
-    <h2>🆕 New Model Releases (Kimi · GLM · Qwen · Llama · Mistral &amp; more)</h2>
-    {section_or_empty(model_releases, release_item)}
 
     <h2>⚙️ Framework &amp; Tool Releases (VS Code · AutoGen · CrewAI · LangGraph &amp; more)</h2>
     {section_or_empty(gh_releases, gh_item)}
@@ -378,8 +680,8 @@ def build_html(hf_trending, model_releases, gh_releases, blogs, arxiv):
 
     <div class="intro" style="margin-top:28px;">
       <strong>About this digest:</strong> Your daily briefing on <strong>Agentic AI</strong> —
-      curated and delivered by <strong>Helias AI &amp; Analytics</strong>. Covering model releases
-      from every major lab, open-source framework updates, VS Code &amp; dev tool releases,
+      curated and delivered by <strong>Helias AI &amp; Analytics</strong>. Leading with new model
+      releases from the major labs, then open-source framework updates, VS Code &amp; dev tool releases,
       industry news, and the latest academic research on autonomous AI systems.
     </div>
 
@@ -429,15 +731,16 @@ def main():
     items_sent_before = len(cache)
     print(f"  📦 Cache loaded: {items_sent_before} items previously sent")
 
+    print("  → Major model releases (big labs)...")
+    major_raw = fetch_major_model_releases()
+    # exact-key dedup only: fuzzy title matching would merge sibling models
+    major_filtered = [item for item, _ in filter_new_items(major_raw, MAJOR_KEY_FIELDS, cache, local_dedup=False)][:20]
+    print(f"     {len(major_raw)} total, {len(major_filtered)} new (after dedup)")
+
     print("  → Hugging Face trending...")
     hf_trending_raw = fetch_huggingface_trending()
     hf_trending_filtered = [item for item, _ in filter_new_items(hf_trending_raw, ['name', 'type'], cache)][:8]
     print(f"     {len(hf_trending_raw)} total, {len(hf_trending_filtered)} new (after dedup)")
-
-    print("  → New model releases (HF orgs)...")
-    model_releases_raw = fetch_new_model_releases()
-    model_releases_filtered = [item for item, _ in filter_new_items(model_releases_raw, ['name', 'org'], cache)][:12]
-    print(f"     {len(model_releases_raw)} total, {len(model_releases_filtered)} new (after dedup)")
 
     print("  → GitHub framework/tool releases...")
     gh_releases_raw = fetch_github_releases()
@@ -455,19 +758,19 @@ def main():
     print(f"     {len(arxiv_raw)} total, {len(arxiv_filtered)} new (after dedup)")
 
     # Only send if there are new items
-    if not any([hf_trending_filtered, model_releases_filtered, gh_releases_filtered, blogs_filtered, arxiv_filtered]):
+    if not any([major_filtered, hf_trending_filtered, gh_releases_filtered, blogs_filtered, arxiv_filtered]):
         print(f"  ⏭️  No new items found. Skipping email.")
         print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Aggregation complete (no changes)")
         return
 
     today = datetime.now().strftime("%B %d, %Y")
-    html = build_html(hf_trending_filtered, model_releases_filtered, gh_releases_filtered, blogs_filtered, arxiv_filtered)
+    html = build_html(major_filtered, hf_trending_filtered, gh_releases_filtered, blogs_filtered, arxiv_filtered)
     send_email(f"Helias AI & Analytics | Agentic AI Daily Digest — {today}", html)
 
     # Update cache with newly sent items
     for items, key_fields in [
+        (major_raw, MAJOR_KEY_FIELDS),
         (hf_trending_raw, ['name', 'type']),
-        (model_releases_raw, ['name', 'org']),
         (gh_releases_raw, ['name', 'version']),
         (blogs_raw, ['title', 'source']),
         (arxiv_raw, ['title', 'authors']),

@@ -24,18 +24,20 @@ requirements.txt   # feedparser, requests, python-dotenv
 setup.sh           # one-command VPS setup (venv + pip + .env scaffold)
 README.md          # public-facing deploy guide
 CLAUDE.md          # this file
+tests/test_release_detector.py  # labelled headlines for the model-release classifier
 ```
 
 ---
 
 ## Architecture
 
-`aggregator.py` has five fetch functions + builder + sender:
+`aggregator.py` has five fetch stages + builder + sender:
 
 | Function | What it does |
 |---|---|
 | `fetch_huggingface_trending()` | HF REST API — 5 models + 5 spaces matching "agentic AI" / "AI agent", sorted by lastModified |
-| `fetch_new_model_releases()` | HF REST API — latest 2 models per org for 11 labs (Kimi/Moonshot, GLM/Zhipu, Qwen, DeepSeek, Meta Llama, Mistral, Google, Microsoft, Yi, Cohere, xAI/Grok) |
+| `fetch_major_model_releases()` | **Top section.** Big-lab model releases from the last 3 days (`MAJOR_RELEASE_WINDOW_DAYS`): official lab feeds (`LAB_FEEDS`), Anthropic sitemap + article publish date (no RSS exists), press backup for every lab — Hacker News, TechCrunch, The Verge, The Decoder, Ars Technica, VentureBeat (`PRESS_FEEDS`), dropped when an official post covers the same model, and brand-new HF repos by `createdAt` on 16 lab orgs (`LAB_HF_ORGS`) |
+| `looks_like_model_release()` | Rule-based headline classifier (model family + version / launch verb). Labelled cases in `tests/test_release_detector.py` — add a case whenever a release is missed or a false alarm appears |
 | `fetch_github_releases()` | GitHub Atom feeds — latest release for 14 repos (VS Code, AutoGen, Semantic Kernel, CrewAI, LangGraph, LlamaIndex, PydanticAI, OpenAI Agents SDK, Dify, Agno, LiteLLM, Mem0, n8n, Flowise) |
 | `fetch_blog_rss()` | feedparser — 20 RSS feeds across AI labs, dev tools, industry news, research commentary; 2 posts each, capped at 20 |
 | `fetch_arxiv_papers()` | arXiv Atom API — searches "agentic AI OR AI agent OR autonomous agent OR multi-agent LLM OR agentic workflow", returns 8 most recent |
@@ -46,8 +48,8 @@ All fetch functions are independent and can be tested individually.
 
 ## Email Sections (in order)
 
-1. 🤗 Hugging Face — Trending Models & Spaces
-2. 🆕 New Model Releases (Kimi · GLM · Qwen · Llama · Mistral & more)
+1. 🚨 Major Model Releases — Big Labs First (announcements newest-first, then open-weight repos)
+2. 🤗 Hugging Face — Trending Models & Spaces
 3. ⚙️ Framework & Tool Releases (VS Code · AutoGen · CrewAI · LangGraph & more)
 4. 📰 Industry News & Blog Posts
 5. 📄 arXiv Research Papers
@@ -214,6 +216,8 @@ The bot now tracks all items sent in the past **7 days** using a `sent_items.jso
 - **VPS**: Hostinger Ubuntu 24 VPS. Can be silently stopped by Hostinger — if cron stops firing, check VPS status first.
 - **GitHub Atom feeds**: No auth needed. Some repos may have no releases yet — those are silently skipped.
 - **xAI RSS**: Feed URL may be unstable — silently skipped on error, does not block the rest.
+- **Major model releases**: the headline classifier is heuristic. Known misses: launches whose title has neither a version number nor a launch verb (e.g. "Advancing X with Gemini Titanium"), and brand-new family names in corporate newsrooms. xAI blocks automated readers (403), so Grok is covered only via press headlines and the `xai-org` HF org. Anthropic detection depends on the site's sitemap and `og:title` / `article:published_time` meta tags.
+- **Timeliness**: the digest runs once a day, so a release can be up to ~24 h old when it arrives.
 
 ---
 

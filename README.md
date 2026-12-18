@@ -6,6 +6,7 @@ A daily email newsletter bot that aggregates the latest agentic AI research, dem
 
 | Source | Content |
 |---|---|
+| **Major model releases (top of email)** | New models from Anthropic, OpenAI, Google, Meta, Microsoft, xAI, Mistral, NVIDIA, Amazon, Apple, DeepSeek, Qwen, Moonshot, Zhipu — official announcements plus new open-weight repos |
 | **arXiv** | Latest academic papers on agentic AI, autonomous agents, multi-agent LLMs |
 | **Hugging Face** | Recently updated models and spaces tagged with AI agents |
 | **Anthropic Blog** | Claude, Constitutional AI, safety research |
