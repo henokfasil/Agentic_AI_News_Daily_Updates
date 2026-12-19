@@ -3,6 +3,7 @@ import smtplib
 import requests
 import urllib.parse
 import json
+import time
 import re
 import html as html_lib
 import calendar
@@ -369,6 +370,80 @@ def summarize_model_card(readme):
     return ""
 
 
+_CARD_BOILERPLATE = re.compile(
+    r"check out the configuration reference|bootstrapped with|"
+    r"more information needed|model card (has been )?automatically generated", re.I)
+
+
+def summarize_hf_card(readme):
+    """Description of a Hugging Face model or Space: the author's own
+    `short_description` if set, otherwise the card's first prose paragraph."""
+    header = re.match(r"\A\s*---\n(.*?)\n---", readme or "", flags=re.S)
+    if header:
+        short = re.search(r"^short_description:\s*(.+)$", header.group(1), re.M)
+        if short:
+            text = short.group(1).strip().strip("\"'")
+            if len(text) >= 15:
+                return _shorten(text)
+    summary = summarize_model_card(readme)
+    return "" if _CARD_BOILERPLATE.search(summary) else summary
+
+
+def enrich_hf_trending(items):
+    """Add a description to each trending model / Space being sent."""
+    for item in items:
+        if item.get("summary"):
+            continue
+        base = "spaces/" if item["type"] == "Space" else ""
+        try:
+            time.sleep(0.3)   # be polite: Hugging Face rate-limits bursts
+
+            readme = _http_get(f"https://huggingface.co/{base}{item['name']}/raw/main/README.md").text
+            item["summary"] = summarize_hf_card(readme[:20000])
+        except Exception as e:
+            print(f"  Summary unavailable [{item['name'][:50]}]: {e}")
+    return items
+
+
+def enrich_blog_summaries(posts):
+    """Some feeds (e.g. Google DeepMind) ship no summary: use the article's
+    own description instead."""
+    for post in posts:
+        if post.get("summary") or not post.get("link", "").startswith("http"):
+            continue
+        try:
+            post["summary"] = _page_description(_http_get(post["link"]).text[:300000], post["title"])
+        except Exception as e:
+            print(f"  Summary unavailable [{post['title'][:50]}]: {e}")
+    return posts
+
+
+def summarize_release_notes(notes_html):
+    """1–2 lines from a GitHub release body: the first few changelog bullets,
+    or the first paragraph when the notes are prose."""
+    body = re.sub(r"<h[1-6]\b.*?</h[1-6]>", " ", notes_html or "", flags=re.S | re.I)
+    bullets = []
+    for raw in re.findall(r"<li\b[^>]*>(.*?)</li>", body, re.S | re.I):
+        text = _clean_text(raw)
+        text = re.sub(r"\s+by @[\w-]+.*$", "", text)               # "... by @user in #123"
+        text = re.sub(r"\s*\(?(#\d+|https?://\S+)\)?$", "", text).strip(" .;")
+        if len(text) < 12 or text.startswith("@") or "first contribution" in text.lower():
+            continue
+        bullets.append(text)
+    if bullets:
+        summary = bullets[0]
+        for extra in bullets[1:3]:
+            if len(summary) + len(extra) + 2 > SUMMARY_MAX_CHARS:
+                break
+            summary += "; " + extra
+        return _shorten(summary)
+    for raw in re.findall(r"<p\b[^>]*>(.*?)</p>", body, re.S | re.I) or [body]:
+        text = _clean_text(raw)
+        if len(text) >= 30 and not text.lower().startswith("full changelog"):
+            return _shorten(text)
+    return ""
+
+
 def enrich_major_summaries(items):
     """Fill in a 1–2 line description for each item that lacks one, taken from
     the publisher's own text (article meta description / model card)."""
@@ -377,8 +452,9 @@ def enrich_major_summaries(items):
             continue
         try:
             if item["kind"] == "Open weights":
+                time.sleep(0.3)   # be polite: Hugging Face rate-limits bursts
                 readme = _http_get(f"https://huggingface.co/{item['title']}/raw/main/README.md").text
-                item["summary"] = summarize_model_card(readme[:20000])
+                item["summary"] = summarize_hf_card(readme[:20000])
             else:
                 item["summary"] = _page_description(_http_get(item["link"]).text[:300000], item["title"])
         except Exception as e:
@@ -595,6 +671,8 @@ def fetch_github_releases():
                     "version": e.title,
                     "link": e.link,
                     "updated": e.get("updated", "")[:10],
+                    "summary": summarize_release_notes(
+                        (e.get("content") or [{}])[0].get("value", "") or e.get("summary", "")),
                 })
         except Exception as ex:
             print(f"  GitHub releases error [{name}]: {ex}")
@@ -644,7 +722,8 @@ def fetch_blog_rss():
                     "source": name,
                     "title": entry.get("title", "No title"),
                     "link":  entry.get("link", "#"),
-                    "summary": summary[:200] + "..." if len(summary) > 200 else summary,
+                    # feeds often ship HTML (images, links): plain text only
+                    "summary": _shorten(_clean_text(summary)),
                 })
         except Exception as e:
             print(f"  RSS error [{name}]: {e}")
@@ -670,7 +749,7 @@ def fetch_arxiv_papers():
         summary = entry.get("summary", "")
         papers.append({
             "title":   entry.title.replace("\n", " "),
-            "summary": summary[:300] + "..." if len(summary) > 300 else summary,
+            "summary": _shorten(_clean_text(summary), 300),
             "link":    entry.link,
             "authors": authors,
         })
@@ -688,12 +767,17 @@ def build_html(major_releases, hf_trending, gh_releases, blogs, arxiv):
                "<p style='color:#888;padding:10px 0;'>Nothing new found today.</p>"
 
     # --- renderers ---
+    def desc(item):
+        """Optional plain-text description line under an item."""
+        text = item.get("summary")
+        return f'\n          <p class="desc">{html_lib.escape(text)}</p>' if text else ""
+
     def hf_item(h):
         icon = "🧠" if h["type"] == "Model" else "🚀"
         return f"""
         <div class="item">
           <span class="badge">{h['type']}</span>
-          <a href="{h['link']}">{icon} {h['name']}</a>
+          <a href="{h['link']}">{icon} {h['name']}</a>{desc(h)}
         </div>"""
 
     def major_item(m):
@@ -719,23 +803,21 @@ def build_html(major_releases, hf_trending, gh_releases, blogs, arxiv):
         return f"""
         <div class="item">
           <span class="badge gh">Release</span>
-          <a href="{g['link']}">⚙️ {g['name']} — {g['version']}</a>{date}
+          <a href="{g['link']}">⚙️ {g['name']} — {g['version']}</a>{date}{desc(g)}
         </div>"""
 
     def blog_item(b):
         return f"""
         <div class="item">
           <span class="badge">{b['source']}</span>
-          <a href="{b['link']}"> {b['title']}</a>
-          <p class="desc">{b['summary']}</p>
+          <a href="{b['link']}"> {b['title']}</a>{desc(b)}
         </div>"""
 
     def arxiv_item(p):
         return f"""
         <div class="item">
           <a href="{p['link']}">{p['title']}</a>
-          <div class="meta">✍️ {p['authors']}</div>
-          <p class="desc">{p['summary']}</p>
+          <div class="meta">✍️ {p['authors']}</div>{desc(p)}
         </div>"""
 
     return f"""<!DOCTYPE html>
@@ -863,6 +945,7 @@ def main():
     print("  → Hugging Face trending...")
     hf_trending_raw = fetch_huggingface_trending()
     hf_trending_filtered = [item for item, _ in filter_new_items(hf_trending_raw, ['name', 'type'], cache)][:8]
+    enrich_hf_trending(hf_trending_filtered)
     print(f"     {len(hf_trending_raw)} total, {len(hf_trending_filtered)} new (after dedup)")
 
     print("  → GitHub framework/tool releases...")
@@ -873,6 +956,7 @@ def main():
     print("  → Industry blogs & news...")
     blogs_raw = fetch_blog_rss()
     blogs_filtered = [item for item, _ in filter_new_items(blogs_raw, ['title', 'source'], cache)][:12]
+    enrich_blog_summaries(blogs_filtered)
     print(f"     {len(blogs_raw)} total, {len(blogs_filtered)} new (after dedup)")
 
     print("  → arXiv papers...")
