@@ -98,6 +98,40 @@ def test_summaries():
     assert _shorten("word " * 80).endswith("…") and len(_shorten("word " * 80)) <= 241
 
 
+def test_section_summaries():
+    from aggregator import summarize_hf_card, summarize_release_notes, build_html
+    # Space: author's short_description wins over README boilerplate
+    space = ("---\ntitle: AgentShield AI\nsdk: static\nshort_description: AI Agent Security Control Plane\n---\n"
+             "# Getting Started with Create React App\n\nThis project was bootstrapped with "
+             "[Create React App](https://github.com/facebook/create-react-app).\n")
+    assert summarize_hf_card(space) == "AI Agent Security Control Plane"
+    # default Space template carries no information
+    assert summarize_hf_card(
+        "---\ntitle: X\nsdk: static\n---\n\nCheck out the configuration reference at "
+        "https://huggingface.co/docs/hub/spaces-config-reference\n") == ""
+    # GitHub release notes: changelog bullets, author/PR noise removed
+    notes = ("<h2>What's Changed</h2><ul>"
+             "<li>Add streaming support for tool calls by @alice in <a href=\"https://github.com/o/r/pull/12\">#12</a></li>"
+             "<li>Fix checkpoint race condition in async graphs by @bob in https://github.com/o/r/pull/13</li>"
+             "<li>@carol made their first contribution in #14</li></ul>"
+             "<p><strong>Full Changelog</strong>: <a href=\"#\">v1.0...v1.1</a></p>")
+    assert summarize_release_notes(notes) == (
+        "Add streaming support for tool calls; Fix checkpoint race condition in async graphs")
+    # prose-style notes
+    assert summarize_release_notes(
+        "<p>The update addresses these issues, including a fix for a security vulnerability.</p>"
+    ).startswith("The update addresses these issues")
+    assert summarize_release_notes("") == ""
+    # every section renders its description, HTML-escaped
+    page = build_html(
+        [], [{"type": "Model", "name": "a/b", "link": "#", "summary": "Intent classifier <for> escrow"}],
+        [{"name": "LangGraph", "repo": "x/y", "version": "1.1", "link": "#", "updated": "", "summary": "Adds streaming"}],
+        [{"source": "S", "title": "T", "link": "#", "summary": "Blog text"}],
+        [{"title": "P", "link": "#", "authors": "A", "summary": "Paper text"}])
+    for expected in ("Intent classifier &lt;for&gt; escrow", "Adds streaming", "Blog text", "Paper text"):
+        assert f'<p class="desc">{expected}</p>' in page
+
+
 def test_release_detector():
     wrong = [(t, s, e) for t, s, e in CASES if looks_like_model_release(t, strict=s) != e]
     assert not wrong, "Misclassified:\n" + "\n".join(f"  expected={e} strict={s}: {t}" for t, s, e in wrong)
@@ -107,4 +141,5 @@ if __name__ == "__main__":
     test_release_detector()
     test_press_reports_keyed_by_model()
     test_summaries()
+    test_section_summaries()
     print(f"OK — {len(CASES)} labelled headlines classified correctly")
