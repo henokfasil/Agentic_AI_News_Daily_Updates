@@ -67,6 +67,37 @@ def test_press_reports_keyed_by_model():
     assert _lab_for_family("EmbeddingGemma") == "Google" and _lab_for_family("banana") is None
 
 
+def test_summaries():
+    from aggregator import summarize_model_card, _is_useful_summary, _shorten, _page_description
+    card = (
+        "---\nlicense: mit\ntags:\n- x\n---\n\n# GSLM2 6.5B\n\n"
+        "[![badge](https://img.shields.io/a.svg)](https://github.com/x)\n\n"
+        "Blog · Introduction · Benchmark Results · Quick Start\n\n"
+        "<div align=\"center\"><img src=\"logo.svg\"/></div>\n\n"
+        "This **spoken language model** accompanies [GSLM2](https://example.org): "
+        "multi-stream speech representation learning.\n\n## Files\n\n| a | b |\n|---|---|\n"
+    )
+    assert summarize_model_card(card) == (
+        "This spoken language model accompanies GSLM2: multi-stream speech representation learning.")
+    assert summarize_model_card("---\nlicense: mit\n---\n\n# Title only\n") == ""
+    # alt-text, title echoes and generic taglines are rejected
+    assert not _is_useful_summary("a hero image that reads Gemini Helium, on a dark blue gradient", "Introducing Gemini Helium")
+    assert not _is_useful_summary("EmbeddingGemma for Biomedicine", "Introducing EmbeddingGemma for Biomedicine")
+    assert not _is_useful_summary(
+        "The most powerful AI platform for enterprises. Customize, fine-tune, and deploy AI assistants.",
+        "Mistral 5. Nano and Flash")
+    assert _is_useful_summary(
+        "GPT-Live-1.2 brings full-duplex video to ChatGPT and the OpenAI API.",
+        "Introducing GPT-Live-1.2 with full-duplex video")
+    page = ('<meta name="description" content="The most powerful AI platform for enterprises, with open models.">'
+            "<p>Short.</p><p>Mistral 5 Nano and Flash are our new open-weight models, built for agents "
+            "and available today on every major cloud.</p>")
+    assert _page_description(page, "Mistral 5. Nano and Flash").startswith("Mistral 5 Nano and Flash are")
+    long = "First sentence is here and it is long enough to be kept as it is. " + "word " * 80
+    assert _shorten(long) == "First sentence is here and it is long enough to be kept as it is."
+    assert _shorten("word " * 80).endswith("…") and len(_shorten("word " * 80)) <= 241
+
+
 def test_release_detector():
     wrong = [(t, s, e) for t, s, e in CASES if looks_like_model_release(t, strict=s) != e]
     assert not wrong, "Misclassified:\n" + "\n".join(f"  expected={e} strict={s}: {t}" for t, s, e in wrong)
@@ -75,4 +106,5 @@ def test_release_detector():
 if __name__ == "__main__":
     test_release_detector()
     test_press_reports_keyed_by_model()
+    test_summaries()
     print(f"OK — {len(CASES)} labelled headlines classified correctly")

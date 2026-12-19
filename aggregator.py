@@ -281,9 +281,120 @@ def _model_keys(title):
     return keys or {_norm_title(m.group(0)) for m in _RE_FAMILY.finditer(title)}
 
 
-def _announcement(lab, title, link, published, via=None):
+SUMMARY_MAX_CHARS = 240
+
+
+def _clean_text(raw):
+    """HTML/entity-laden text -> one plain line."""
+    text = re.sub(r"<(script|style)\b.*?</\1>", " ", raw or "", flags=re.S | re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(html_lib.unescape(text).split())
+
+
+def _shorten(text, limit=SUMMARY_MAX_CHARS):
+    """Keep whole sentences up to `limit`; otherwise cut at a word boundary."""
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", head)]
+    if ends and ends[-1] >= 60:
+        return head[:ends[-1]]
+    return head.rsplit(" ", 1)[0].rstrip(",;:—-") + "…"
+
+
+_TITLE_STOPWORDS = {
+    "introducing", "announcing", "announces", "launches", "launch", "releases",
+    "with", "from", "that", "this", "your", "model", "models", "more", "into",
+}
+
+
+def _is_useful_summary(summary, title):
+    """Reject alt-text, title echoes and generic site taglines: a summary must
+    be a real sentence and mention at least one distinctive word of the title."""
+    if len(summary) < 50 or re.match(r"(an? )?(hero )?(image|photo|illustration|logo)\b", summary, re.I):
+        return False
+    if _norm_title(summary) == _norm_title(title):
+        return False
+    words = {w for w in re.findall(r"[a-z0-9][a-z0-9.\-]{2,}", title.lower())
+             if (len(w) >= 4 or any(c.isdigit() for c in w)) and w not in _TITLE_STOPWORDS}
+    low = summary.lower()
+    return not words or any(w.strip(".-") in low for w in words)
+
+
+def _feed_summary(entry):
+    summary = _shorten(_clean_text(entry.get("summary", "")))
+    return summary if _is_useful_summary(summary, entry.get("title", "")) else ""
+
+
+def _page_description(page, title):
+    """Publisher-written description: meta tags first, then the first body
+    paragraph that is actually about the headline."""
+    candidates = []
+    for pattern in (
+        r'<meta[^>]+(?:property|name)="(?:og:description|description|twitter:description)"[^>]+content="([^"]+)"',
+        r'<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="(?:og:description|description|twitter:description)"',
+    ):
+        candidates += re.findall(pattern, page, re.I)
+    candidates += re.findall(r"<p\b[^>]*>(.*?)</p>", page, re.S | re.I)[:40]
+    for raw in candidates:
+        text = _clean_text(raw)
+        if len(text) >= 80 or raw in candidates[:6]:
+            summary = _shorten(text)
+            if _is_useful_summary(summary, title):
+                return summary
+    return ""
+
+
+def summarize_model_card(readme):
+    """First sentence(s) of real prose in a Hugging Face model card."""
+    text = re.sub(r"\A\s*---\n.*?\n---\s*\n", "", readme or "", count=1, flags=re.S)  # YAML header
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)            # images
+    text = re.sub(r"\[\s*\]\([^)]*\)", " ", text)                 # badge links left empty
+    text = re.sub(r"<[^>]+>", " ", text)                          # inline HTML
+    for para in re.split(r"\n\s*\n", text):
+        lines = [l.strip() for l in para.splitlines() if l.strip()]
+        if not lines or any(l.startswith(("#", "|", "- ", "* ", ">", "1.")) for l in lines):
+            continue
+        prose = " ".join(lines)
+        prose = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", prose)   # [text](url) -> text
+        prose = re.sub(r"[*_`]+", "", prose)
+        prose = " ".join(html_lib.unescape(prose).split())
+        if re.search(r"\s[·|•]\s.*\s[·|•]\s", prose):             # navigation / link bar
+            continue
+        if len(prose) >= 40 and len(re.findall(r"[A-Za-z]{3,}", prose)) >= 6:
+            return _shorten(prose)
+    return ""
+
+
+def enrich_major_summaries(items):
+    """Fill in a 1–2 line description for each item that lacks one, taken from
+    the publisher's own text (article meta description / model card)."""
+    for item in items:
+        if item.get("summary"):
+            continue
+        try:
+            if item["kind"] == "Open weights":
+                readme = _http_get(f"https://huggingface.co/{item['title']}/raw/main/README.md").text
+                item["summary"] = summarize_model_card(readme[:20000])
+            else:
+                item["summary"] = _page_description(_http_get(item["link"]).text[:300000], item["title"])
+        except Exception as e:
+            print(f"  Summary unavailable [{item['title'][:50]}]: {e}")
+        if not item.get("summary") and item["kind"] == "Open weights":
+            tags = [t for t in item.get("tags", []) if ":" not in t][:4]
+            if item.get("task") or tags:
+                item["summary"] = "Model card has no description. Tags: " + ", ".join(
+                    ([item["task"]] if item.get("task") else []) + [t for t in tags if t != item.get("task")])
+    return items
+
+
+def _announcement(lab, title, link, published, via=None, summary=""):
     title = " ".join(title.split())
     return {
+        "summary": summary,
         "kind": "Press report" if via else "Announcement",
         "lab": lab,
         # dedup-cache id: press reports are keyed by model so that a second
@@ -327,7 +438,8 @@ def fetch_anthropic_announcements(cutoff):
                 continue
             title = html_lib.unescape(t.group(1))
             if looks_like_model_release(title):
-                items.append(_announcement("Anthropic", title, url, published))
+                items.append(_announcement("Anthropic", title, url, published,
+                                           summary=_page_description(page, title)))
         except Exception as e:
             print(f"  Anthropic page error [{url}]: {e}")
     return items
@@ -344,7 +456,8 @@ def fetch_lab_announcements(cutoff):
                 if not published or published < cutoff:
                     continue
                 if looks_like_model_release(title, strict=strict):
-                    items.append(_announcement(lab, title, entry.get("link", "#"), published))
+                    items.append(_announcement(lab, title, entry.get("link", "#"), published,
+                                               summary=_feed_summary(entry)))
         except Exception as e:
             print(f"  Lab feed error [{lab} | {url}]: {e}")
     return items
@@ -362,8 +475,14 @@ def fetch_press_announcements(cutoff):
                     continue
                 family = _RE_FAMILY.search(title)
                 lab = _lab_for_family(family.group(0)) if family else None
-                if lab and looks_like_model_release(title, strict=True):
-                    items.append(_announcement(lab, title, entry.get("link", "#"), published, via=outlet))
+                # press writes about existing models constantly (benchmarks,
+                # reviews), so a launch verb is mandatory here
+                if lab and _RE_LAUNCH.search(title) and looks_like_model_release(title, strict=True):
+                    # Hacker News "summaries" are just link boilerplate: leave
+                    # empty so the linked article's own description is used
+                    summary = "" if outlet == "Hacker News" else _feed_summary(entry)
+                    items.append(_announcement(lab, title, entry.get("link", "#"), published,
+                                               via=outlet, summary=summary))
         except Exception as e:
             print(f"  Press feed error [{outlet}]: {e}")
     return items
@@ -397,6 +516,8 @@ def fetch_lab_hf_repos(cutoff):
                     "published": created_dt.isoformat(),
                     "via": "Hugging Face",
                     "task": m.get("pipeline_tag") or "",
+                    "tags": m.get("tags") or [],
+                    "summary": "",
                     "more": extra if extra > 0 and m is fresh[HF_MAX_REPOS_PER_ORG - 1][0] else 0,
                 })
         except Exception as e:
@@ -578,6 +699,7 @@ def build_html(major_releases, hf_trending, gh_releases, blogs, arxiv):
     def major_item(m):
         esc = html_lib.escape
         icon = {"Open weights": "📦", "Press report": "📰"}.get(m["kind"], "🚀")
+        summary = f'\n          <p class="desc">{esc(m["summary"])}</p>' if m.get("summary") else ""
         details = [m["date"], m["kind"]]
         if m.get("task"):
             details.append(m["task"])
@@ -589,7 +711,7 @@ def build_html(major_releases, hf_trending, gh_releases, blogs, arxiv):
         <div class="item major">
           <span class="badge major">{esc(m['lab'])}</span>
           <a href="{esc(m['link'], quote=True)}">{icon} {esc(m['title'])}</a>
-          <div class="meta">{esc(' · '.join(details))}</div>
+          <div class="meta">{esc(' · '.join(details))}</div>{summary}
         </div>"""
 
     def gh_item(g):
@@ -736,6 +858,7 @@ def main():
     # exact-key dedup only: fuzzy title matching would merge sibling models
     major_filtered = [item for item, _ in filter_new_items(major_raw, MAJOR_KEY_FIELDS, cache, local_dedup=False)][:20]
     print(f"     {len(major_raw)} total, {len(major_filtered)} new (after dedup)")
+    enrich_major_summaries(major_filtered)   # only for items actually being sent
 
     print("  → Hugging Face trending...")
     hf_trending_raw = fetch_huggingface_trending()
